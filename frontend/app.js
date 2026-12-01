@@ -230,16 +230,34 @@ function updateCameraDisplay(mediaCount = null) {
 
 onEl('btnModeLatest', 'click', () => {
     cameraStreamMode = 'latest';
-    document.getElementById('btnModeLatest').className = 'text-xs px-2 py-1 rounded bg-indigo-600 text-white';
-    document.getElementById('btnModeStream').className = 'text-xs px-2 py-1 rounded bg-slate-800 text-slate-300';
+    document.getElementById('btnModeLatest').className = 'text-xs px-2.5 py-1 rounded bg-indigo-600 text-white font-medium';
+    document.getElementById('btnModeStream').className = 'text-xs px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700';
     updateCameraDisplay();
 });
 
 onEl('btnModeStream', 'click', () => {
     cameraStreamMode = 'stream';
-    document.getElementById('btnModeStream').className = 'text-xs px-2 py-1 rounded bg-indigo-600 text-white';
-    document.getElementById('btnModeLatest').className = 'text-xs px-2 py-1 rounded bg-slate-800 text-slate-300';
+    document.getElementById('btnModeStream').className = 'text-xs px-2.5 py-1 rounded bg-indigo-600 text-white font-medium';
+    document.getElementById('btnModeLatest').className = 'text-xs px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700';
     updateCameraDisplay();
+});
+
+function toggleCameraFullscreen() {
+    const stage = document.getElementById('cameraStage');
+    if (!stage) return;
+    if (!document.fullscreenElement) {
+        if (stage.requestFullscreen) stage.requestFullscreen();
+    } else if (document.exitFullscreen) {
+        document.exitFullscreen();
+    }
+}
+
+onEl('btnCameraFullscreen', 'click', toggleCameraFullscreen);
+onEl('cameraStage', 'dblclick', toggleCameraFullscreen);
+document.addEventListener('fullscreenchange', () => {
+    const btn = document.getElementById('btnCameraFullscreen');
+    if (!btn) return;
+    btn.textContent = document.fullscreenElement ? '✕ Thoát toàn màn hình' : '⛶ Toàn màn hình';
 });
 
 // Nút test gửi ảnh JPEG qua HTTP POST /api/camera/upload
