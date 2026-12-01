@@ -6,8 +6,13 @@ let networkState = {};
 let pendingNodes = [];
 let controlSchema = {};
 let selectedNodeId = 'node_1';
-let cameraStreamMode = 'latest'; // 'latest' | 'stream'
+let cameraStreamMode = 'stream'; // Mặc định dùng luồng MJPEG trực tiếp để giảm trễ tối đa
 let sensorChart = null;
+let currentFrameBlobUrl = null;
+let fpsFrameCount = 0;
+let fpsWindowStart = Date.now();
+let currentFps = 0;
+let lastTopologyRefreshAt = 0;
 
 function onEl(id, event, handler) {
     const el = document.getElementById(id);
@@ -25,6 +30,9 @@ function logEvent(msg, level = 'info') {
     line.className = color;
     line.textContent = `[${new Date().toLocaleTimeString('vi-VN')}] ${msg}`;
     box.prepend(line);
+    while (box.children.length > 80) {
+        box.lastElementChild.remove();
+    }
 }
 
 // Xác thực token
@@ -171,6 +179,13 @@ function renderSelectedDetails() {
     document.getElementById('valError').textContent = n.error || 'OK';
 }
 
+function setPreviewBlobUrl(blob) {
+    const nextUrl = URL.createObjectURL(blob);
+    if (currentFrameBlobUrl) URL.revokeObjectURL(currentFrameBlobUrl);
+    currentFrameBlobUrl = nextUrl;
+    return nextUrl;
+}
+
 function updateCameraDisplay(mediaCount = null) {
     const img = document.getElementById('cameraPreview');
     const placeholder = document.getElementById('cameraPlaceholder');
@@ -182,9 +197,24 @@ function updateCameraDisplay(mediaCount = null) {
     }
 
     if (cameraStreamMode === 'stream') {
+        img.classList.add('hidden');
+        placeholder.classList.remove('hidden');
+        const targetNode = selectedNodeId;
+        img.onload = () => {
+            img.classList.remove('hidden');
+            placeholder.classList.add('hidden');
+        };
+        img.onerror = () => {
+            img.classList.add('hidden');
+            placeholder.classList.remove('hidden');
+            // Tự động kết nối lại luồng MJPEG sau 2s nếu mạng hoặc container vừa khởi động lại
+            setTimeout(() => {
+                if (cameraStreamMode === 'stream' && selectedNodeId === targetNode) {
+                    img.src = `/api/camera/${encodeURIComponent(targetNode)}/stream?t=${Date.now()}`;
+                }
+            }, 2000);
+        };
         img.src = `/api/camera/${encodeURIComponent(selectedNodeId)}/stream?t=${Date.now()}`;
-        img.classList.remove('hidden');
-        placeholder.classList.add('hidden');
     } else {
         img.onload = () => {
             img.classList.remove('hidden');
@@ -547,9 +577,13 @@ socket.on('network_update', (state) => {
     networkState = state || {};
     renderNodeList();
     renderSelectedDetails();
-    socket.emit('select_node', selectedNodeId, (res) => {
-        if (res && res.ok) renderTopology(res.routing);
-    });
+    const now = Date.now();
+    if (now - lastTopologyRefreshAt >= 2500) {
+        lastTopologyRefreshAt = now;
+        socket.emit('select_node', selectedNodeId, (res) => {
+            if (res && res.ok) renderTopology(res.routing);
+        });
+    }
 });
 
 socket.on('pending_nodes', (list) => {
@@ -558,15 +592,35 @@ socket.on('pending_nodes', (list) => {
 });
 
 socket.on('camera_frame', (frame) => {
-    if (frame.nodeId === selectedNodeId && cameraStreamMode === 'latest') {
+    if (frame.nodeId !== selectedNodeId) return;
+
+    fpsFrameCount++;
+    const now = Date.now();
+    if (now - fpsWindowStart >= 1000) {
+        currentFps = Math.round((fpsFrameCount * 1000) / (now - fpsWindowStart));
+        fpsFrameCount = 0;
+        fpsWindowStart = now;
+    }
+
+    const meta = document.getElementById('cameraMeta');
+    if (meta) {
+        const kb = frame.sizeBytes ? (frame.sizeBytes / 1024).toFixed(1) : '0';
+        meta.textContent = `Live (${frame.nodeId}): ${currentFps || 1} FPS • ${kb} KB/frame${frame.id ? ` • DB #${frame.id}` : ''}`;
+    }
+
+    if (cameraStreamMode === 'latest') {
         const img = document.getElementById('cameraPreview');
         const placeholder = document.getElementById('cameraPlaceholder');
         if (img && placeholder) {
-            img.src = frame.image;
+            if (frame.jpeg) {
+                const blob = new Blob([frame.jpeg], { type: frame.mimeType || 'image/jpeg' });
+                img.src = setPreviewBlobUrl(blob);
+            } else if (frame.image) {
+                img.src = frame.image;
+            }
             img.classList.remove('hidden');
             placeholder.classList.add('hidden');
         }
-        logEvent(`Nhận khung hình mới qua HTTP từ ${frame.nodeId} (DB ID #${frame.id}).`, 'info');
     }
 });
 

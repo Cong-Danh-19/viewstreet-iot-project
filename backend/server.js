@@ -36,6 +36,21 @@ app.get('/api/health', (req, res) => {
 // API HTTP nhận và phát hình ảnh/video từ Camera lưu trong PostgreSQL
 app.use('/api/camera', createCameraRoutes(io));
 
+// Bắt gọn lỗi ngắt kết nối giữa chừng khi ESP32 rớt gói Wi-Fi (tránh spam stack trace trong log)
+app.use((err, req, res, next) => {
+    if (err && (err.type === 'request.aborted' || err.code === 'ECONNRESET')) {
+        return;
+    }
+    console.error('[HTTP Error]', err.message || err);
+    if (!res.headersSent) {
+        res.status(err.status || 500).json({ ok: false, error: err.message || 'Internal Server Error' });
+    }
+});
+
+// Giữ socket HTTP Keep-Alive mở 65s để ESP32-CAM tái sử dụng kết nối TCP không phải bắt tay lại
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
 // Đăng ký luồng MQTT và WebSocket
 registerMqttHandlers(io);
 registerSocketHandlers(io);

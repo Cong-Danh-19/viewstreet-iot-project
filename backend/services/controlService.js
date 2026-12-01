@@ -17,8 +17,8 @@ const CONTROL_SCHEMA = {
     set_camera: {
         label: 'Điều khiển Camera HTTP',
         params: {
-            cameraMode: { type: 'select', label: 'Trạng thái Camera', options: ['PERIODIC', 'CONTINUOUS', 'OFF'], default: 'PERIODIC' },
-            intervalSec: { type: 'number', label: 'Chu kỳ chụp (giây)', min: 1, max: 3600, default: 10 },
+            cameraMode: { type: 'select', label: 'Trạng thái Camera', options: ['CONTINUOUS', 'PERIODIC', 'OFF'], default: 'CONTINUOUS' },
+            intervalSec: { type: 'number', label: 'Chu kỳ chụp khi PERIODIC (giây)', min: 0.2, max: 3600, default: 1 },
         },
     },
     set_threshold: {

@@ -1,6 +1,7 @@
 # ViewStreet — ESP32-CAM Node Firmware
 
 Firmware chính thức cho các nút **ESP32-CAM** trong hệ thống ViewStreet:
+
 - **Định danh duy nhất (`NodeID`) cho từng ESP32**: tự động sinh từ địa chỉ MAC phần cứng eFuse của chip (ví dụ `node_98b78c`) khi đặt `NODE_ID "AUTO"`, hoặc cho phép đặt tên cố định (`"node_1"`, `"node_2"`, ...) trong `include/secrets.h`.
 - **Dữ liệu cảm biến -> gửi tự động lên Adafruit IO (MQTT)**:
   - Đọc **DHT20** (nhiệt độ, độ ẩm), **BH1750** (ánh sáng Lux) trên bus `I2C_NUM_0` (`SDA=GPIO13`, `SCL=GPIO14`) độc lập với Camera SCCB (`I2C_NUM_1`), cùng cảm biến chuyển động/hiện diện (`GPIO15`).

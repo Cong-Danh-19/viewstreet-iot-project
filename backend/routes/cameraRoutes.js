@@ -4,23 +4,33 @@ const registry = require('../services/nodeRegistry');
 const stateManager = require('../services/stateManager');
 const routingService = require('../services/routingService');
 
-const mjpegClients = new Map(); // nodeId -> Set<Response>
+const mjpegClients = new Map();       // nodeId -> Set<Response>
+const latestFrames = new Map();       // nodeId -> { id, buffer, mimeType, ts, sizeBytes }
+const lastDbSaveAt = new Map();       // nodeId -> timestamp (ms)
+const dbSaveInFlight = new Set();     // nodeId currently writing snapshot to PostgreSQL
+const lastNetBroadcastAt = new Map(); // nodeId -> timestamp (ms)
 
-function broadcastMjpegFrame(nodeId, jpegBuffer) {
-    const clients = mjpegClients.get(nodeId);
-    if (!clients || clients.size === 0) return;
+const DB_SNAPSHOT_INTERVAL_MS = 2500; // Lưu snapshot xuống PostgreSQL tối đa mỗi 2.5s để không nghẽn luồng video
+const NET_UPDATE_INTERVAL_MS = 2000;  // Giãn cách phát network_update khi stream camera tốc độ cao
 
+function writeMjpegFrame(res, jpegBuffer) {
+    if (res.writableEnded || res.destroyed) return;
+    // Backpressure: bỏ qua khung hình cho client đang nghẽn băng thông (>256KB chưa xả) để tránh dồn trễ video
+    if (res.writableLength > 256 * 1024) return;
     const header =
         `--frame\r\n` +
         `Content-Type: image/jpeg\r\n` +
         `Content-Length: ${jpegBuffer.length}\r\n\r\n`;
+    res.write(header);
+    res.write(jpegBuffer);
+    res.write('\r\n');
+}
 
+function broadcastMjpegFrame(nodeId, jpegBuffer) {
+    const clients = mjpegClients.get(nodeId);
+    if (!clients || clients.size === 0) return;
     for (const res of clients) {
-        if (!res.writableEnded) {
-            res.write(header);
-            res.write(jpegBuffer);
-            res.write('\r\n');
-        }
+        writeMjpegFrame(res, jpegBuffer);
     }
 }
 
@@ -34,7 +44,8 @@ module.exports = function createCameraRoutes(io) {
 
     /**
      * POST /api/camera/upload?nodeId=node_1&type=image|video
-     * Nhận ảnh JPEG/PNG hoặc video MP4 trực tiếp qua HTTP từ ESP32-CAM
+     * Nhận ảnh JPEG/PNG hoặc video MP4 trực tiếp qua HTTP từ ESP32-CAM.
+     * Phát luồng MJPEG + WebSocket tức thì từ RAM (<1ms), lưu PostgreSQL bất đồng bộ đối với luồng cao tốc.
      */
     router.post('/upload', rawMediaParser, async (req, res) => {
         try {
@@ -83,54 +94,85 @@ module.exports = function createCameraRoutes(io) {
                 return res.status(400).json({ ok: false, error: 'Dữ liệu hình ảnh/video trống' });
             }
 
-            const saved = await mediaRepo.saveMedia(nodeId, buffer, {
-                mediaType,
-                mimeType: resolvedMime,
-            });
+            const now = Date.now();
+            const isEspStream = Boolean(req.headers['x-node-id']) && mediaType === 'image';
 
-            // Đánh thức node nguồn & các node trung gian để tính tuyến tối ưu qua trung gian
+            // 1. Cập nhật trạng thái online trong RAM (không chặn truy vấn DB trên mỗi khung hình)
             stateManager.touchOnline(nodeId);
             routingService.wakeRelays(stateManager);
-            await routingService.syncTopology();
-
             const fullState = stateManager.getState();
             const routeInfo = routingService.evaluateRoutes(fullState, { source: nodeId });
-
-            if (io) {
-                io.emit('network_update', fullState);
-            }
+            const routingSummary = {
+                optimalRoute: routeInfo.optimalRoute,
+                optimalPath: routeInfo.optimalPath,
+                totalCost: routeInfo.totalCost,
+            };
 
             if (mediaType === 'image') {
+                const prevCached = latestFrames.get(nodeId);
+                const cachedEntry = {
+                    id: prevCached ? prevCached.id : null,
+                    nodeId,
+                    mediaType,
+                    mimeType: resolvedMime,
+                    buffer,
+                    sizeBytes: buffer.length,
+                    ts: now,
+                };
+                latestFrames.set(nodeId, cachedEntry);
+
+                // 2. Đẩy khung hình ngay lập tức sang luồng MJPEG & WebSocket nhị phân (không đợi PostgreSQL)
                 broadcastMjpegFrame(nodeId, buffer);
                 if (io) {
-                    io.to(`cam:${nodeId}`).emit('camera_frame', {
-                        id: saved.id,
+                    io.volatile.to(`cam:${nodeId}`).emit('camera_frame', {
+                        id: cachedEntry.id,
                         nodeId,
                         mediaType,
                         mimeType: resolvedMime,
-                        image: `data:${resolvedMime};base64,${buffer.toString('base64')}`,
-                        ts: saved.ts,
-                        sizeBytes: saved.sizeBytes,
-                        routing: {
-                            optimalRoute: routeInfo.optimalRoute,
-                            optimalPath: routeInfo.optimalPath,
-                            totalCost: routeInfo.totalCost,
-                        },
+                        jpeg: buffer,
+                        ts: now,
+                        sizeBytes: buffer.length,
+                        routing: routingSummary,
                     });
                 }
-            } else if (io) {
-                io.to(`cam:${nodeId}`).emit('camera_video_uploaded', saved);
+
+                // Phát network_update có giãn cách để tránh quá tải giao diện khi camera gửi 10-15 FPS
+                if (io && now - (lastNetBroadcastAt.get(nodeId) || 0) >= NET_UPDATE_INTERVAL_MS) {
+                    lastNetBroadcastAt.set(nodeId, now);
+                    io.emit('network_update', fullState);
+                }
+
+                // 3. Lưu PostgreSQL: đồng bộ nếu bấm nút Test trên Web, bất đồng bộ (mỗi 2.5s) nếu ESP32 stream liên tục
+                if (!isEspStream) {
+                    const saved = await mediaRepo.saveMedia(nodeId, buffer, { mediaType, mimeType: resolvedMime });
+                    cachedEntry.id = saved.id;
+                    lastDbSaveAt.set(nodeId, now);
+                    return res.json({ ok: true, ...saved, routing: routingSummary });
+                }
+
+                if (!dbSaveInFlight.has(nodeId) && now - (lastDbSaveAt.get(nodeId) || 0) >= DB_SNAPSHOT_INTERVAL_MS) {
+                    dbSaveInFlight.add(nodeId);
+                    lastDbSaveAt.set(nodeId, now);
+                    mediaRepo
+                        .saveMedia(nodeId, buffer, { mediaType, mimeType: resolvedMime })
+                        .then((saved) => {
+                            const cur = latestFrames.get(nodeId);
+                            if (cur) cur.id = saved.id;
+                        })
+                        .catch((err) => console.error('[HTTP Camera] Lỗi lưu nền PostgreSQL:', err.message))
+                        .finally(() => dbSaveInFlight.delete(nodeId));
+                }
+
+                return res.status(200).json({ ok: true });
             }
 
-            return res.json({
-                ok: true,
-                ...saved,
-                routing: {
-                    optimalRoute: routeInfo.optimalRoute,
-                    optimalPath: routeInfo.optimalPath,
-                    totalCost: routeInfo.totalCost,
-                },
-            });
+            // Video MP4: lưu trực tiếp vào PostgreSQL
+            const saved = await mediaRepo.saveMedia(nodeId, buffer, { mediaType, mimeType: resolvedMime });
+            if (io) {
+                io.emit('network_update', fullState);
+                io.to(`cam:${nodeId}`).emit('camera_video_uploaded', saved);
+            }
+            return res.json({ ok: true, ...saved, routing: routingSummary });
         } catch (err) {
             console.error('[HTTP Camera] Lỗi upload:', err);
             return res.status(500).json({ ok: false, error: 'Lỗi lưu media vào PostgreSQL' });
@@ -139,18 +181,34 @@ module.exports = function createCameraRoutes(io) {
 
     /**
      * GET /api/camera/:nodeId/stream
-     * Luồng video HTTP MJPEG trực tiếp
+     * Luồng video HTTP MJPEG trực tiếp (tắt Nagle TCP_NODELAY & gửi ngay ảnh gần nhất khi vừa kết nối)
      */
-    router.get('/:nodeId/stream', (req, res) => {
+    router.get('/:nodeId/stream', async (req, res) => {
         const { nodeId } = req.params;
+        if (req.socket) req.socket.setNoDelay(true);
+
         res.writeHead(200, {
             'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
             'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Pragma': 'no-cache',
+            'X-Accel-Buffering': 'no',
             'Connection': 'keep-alive',
         });
 
         if (!mjpegClients.has(nodeId)) mjpegClients.set(nodeId, new Set());
         mjpegClients.get(nodeId).add(res);
+
+        // Hiển thị ngay khung hình đang có sẵn thay vì chờ khung tiếp theo
+        const cached = latestFrames.get(nodeId);
+        if (cached && cached.buffer) {
+            writeMjpegFrame(res, cached.buffer);
+        } else {
+            mediaRepo.getLatestMedia(nodeId).then((media) => {
+                if (media && media.binary_data && !res.writableEnded) {
+                    writeMjpegFrame(res, media.binary_data);
+                }
+            }).catch(() => {});
+        }
 
         req.on('close', () => {
             const set = mjpegClients.get(nodeId);
@@ -160,10 +218,17 @@ module.exports = function createCameraRoutes(io) {
 
     /**
      * GET /api/camera/:nodeId/latest
-     * Lấy khung hình/video mới nhất từ PostgreSQL
+     * Ưu tiên trả khung hình mới nhất từ bộ nhớ đệm RAM (<1ms), dự phòng đọc từ PostgreSQL
      */
     router.get('/:nodeId/latest', async (req, res) => {
         try {
+            const cached = latestFrames.get(req.params.nodeId);
+            if (cached && cached.buffer) {
+                res.setHeader('Content-Type', cached.mimeType || 'image/jpeg');
+                res.setHeader('Cache-Control', 'no-store');
+                return res.send(cached.buffer);
+            }
+
             const media = await mediaRepo.getLatestMedia(req.params.nodeId);
             if (!media) return res.status(404).json({ ok: false, error: 'Chưa có dữ liệu camera trong DB' });
 

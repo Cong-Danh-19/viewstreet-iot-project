@@ -4,7 +4,8 @@
   "description": "Viewstreets Smart Street IoT Backend & Dashboard (InfluxDB + PostgreSQL + HTTP Camera + Docker)",
   "main": "backend/server.js",
   "scripts": {
-    "start": "node backend/server.js"
+    "start": "node backend/server.js",
+    "sim": "node simulate-sensors.js"
   },
   "dependencies": {
     "@influxdata/influxdb-client": "^1.35.0",

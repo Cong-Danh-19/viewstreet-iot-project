@@ -39,11 +39,15 @@ struct JpegFrame {
 TwoWire& sensorWire = Wire;  // I2C_NUM_0 (GPIO13/14); Camera SCCB uses I2C_NUM_1 (GPIO26/27)
 WiFiClient mqttNet;
 PubSubClient mqtt(mqttNet);
+WiFiClient camNet;
+WiFiClientSecure camSecNet;
+HTTPClient camHttp;
 DFRobot_DHT20 dht(&sensorWire, 0x38);
 BH1750 light;
 
 char gNodeId[40] = {};
 char activeBackendUrl[160] = {};
+char camUploadUrl[256] = {};
 char topicTelemetry[96] = {};
 char topicControl[96] = {};
 char otaUrl[192] = {};
@@ -58,22 +62,26 @@ uint16_t cameraPid = 0;
 pixformat_t activePixFmt = PIXFORMAT_JPEG;
 
 LightMode lightMode = LightMode::AUTO;
-CamMode camMode = CamMode::PERIODIC;
+volatile CamMode camMode = CamMode::CONTINUOUS;
 uint8_t manualLedPct = 80;
 uint8_t currentLedPct = 0;
 float lightThreshLux = Defaults::DEFAULT_LIGHT_THRESHOLD_LUX;
 uint32_t motionHoldMs = Defaults::DEFAULT_MOTION_HOLD_SEC * 1000UL;
-uint32_t camIntervalMs = Defaults::DEFAULT_CAMERA_INTERVAL_SEC * 1000UL;
+volatile uint32_t camIntervalMs = Defaults::DEFAULT_CAMERA_INTERVAL_SEC * 1000UL;
 
-bool captureRequested = false;
-bool pendingWebApproval = false;
-bool otaRequested = false;
-bool wifiWasConnected = false;
+volatile bool captureRequested = false;
+volatile bool pendingWebApproval = false;
+volatile bool otaRequested = false;
+volatile bool otaInProgress = false;
+volatile bool camTaskIdle = true;
+volatile bool wifiWasConnected = false;
 bool mdnsReady = false;
-bool backendVerified = false;
+volatile bool backendVerified = false;
+portMUX_TYPE backendUrlMux = portMUX_INITIALIZER_UNLOCKED;
 
 uint32_t lastMotionAt = 0, lastSensorAt = 0, lastTelemetryAt = 0, lastOfflineLogAt = 0;
 uint32_t lastCamAt = 0, lastWifiTryAt = 0, lastMqttTryAt = 0, lastDiscoveryAt = 0;
+uint32_t camStatWindowAt = 0, camStatFrames = 0, camStatErrors = 0, camStatBytes = 0;
 
 // ---------------- Helpers & NodeID ----------------
 
@@ -96,6 +104,8 @@ void copySafe(char* dst, size_t cap, const char* src) {
   strncpy(dst, src, cap - 1);
   dst[cap - 1] = '\0';
 }
+
+void setBackendUrlSafe(const char* src);
 
 void initIdentityAndConfig() {
   if (isConfigured(NODE_ID) && strcasecmp(NODE_ID, "AUTO") != 0) {
@@ -142,7 +152,7 @@ bool tryCameraInit(pixformat_t fmt, framesize_t sz) {
   c.xclk_freq_hz = 20000000;
   c.pixel_format = fmt;
   c.frame_size = sz;
-  c.jpeg_quality = 15;
+  c.jpeg_quality = 16;
   c.fb_count = (psramFound() && fmt == PIXFORMAT_JPEG) ? 2 : 1;
   c.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
@@ -196,7 +206,7 @@ bool acquireJpeg(JpegFrame& out) {
 
   uint8_t* buf = nullptr;
   size_t len = 0;
-  const bool ok = frame2jpg(fb, 80, &buf, &len);
+  const bool ok = frame2jpg(fb, 65, &buf, &len);
   esp_camera_fb_return(fb);
   if (!ok || !buf || len < 4) {
     free(buf);
@@ -349,13 +359,13 @@ void applyConfigJson(const char* json) {
     else if (strcmp(buf, "PERIODIC") == 0) camMode = CamMode::PERIODIC;
   }
   if (jsonStr(json, "backendUrl", buf, sizeof(buf)) && strncmp(buf, "http", 4) == 0) {
-    copySafe(activeBackendUrl, sizeof(activeBackendUrl), buf);
+    setBackendUrlSafe(buf);
     backendVerified = true;
   }
 
   float v = 0.0f;
   if (jsonNum(json, "ledLevel", v))       manualLedPct = static_cast<uint8_t>(constrain(v, 0.0f, 100.0f));
-  if (jsonNum(json, "intervalSec", v))    camIntervalMs = static_cast<uint32_t>(constrain(v, 1.0f, 3600.0f)) * 1000UL;
+  if (jsonNum(json, "intervalSec", v))    camIntervalMs = static_cast<uint32_t>(constrain(v, 0.2f, 3600.0f) * 1000.0f);
   if (jsonNum(json, "lightThreshold", v) && v >= 0.0f && v <= 5000.0f) lightThreshLux = v;
   if (jsonNum(json, "motionHoldSec", v) && v >= 5.0f && v <= 600.0f)   motionHoldMs = static_cast<uint32_t>(v) * 1000UL;
 
@@ -418,27 +428,50 @@ void onMqttMessage(char* topic, uint8_t* payload, unsigned int len) {
 }
 
 bool publishTelemetry() {
-  char errStr[24], sensorFields[80] = {};
-  formatErrorStr(currentErrorMask(), errStr, sizeof(errStr));
+  static float simTemp = 30.5f, simHumi = 66.0f, simLux = 120.0f, simDust = 22.0f;
+  static uint8_t simBat = 95;
+
+  if (Defaults::SIMULATE_MISSING_SENSORS) {
+    simTemp = constrain(simTemp + (static_cast<float>(random(-4, 5)) * 0.1f), 25.0f, 38.5f);
+    simHumi = constrain(simHumi + (static_cast<float>(random(-15, 16)) * 0.1f), 45.0f, 90.0f);
+    simLux  = constrain(simLux  + static_cast<float>(random(-30, 31)), 20.0f, 800.0f);
+    simDust = constrain(simDust + (static_cast<float>(random(-20, 21)) * 0.1f), 8.0f, 80.0f);
+    if (random(0, 10) == 0 && simBat > 30) --simBat;
+  }
+
+  const float outTemp = dhtOk ? temperature : simTemp;
+  const float outHumi = dhtOk ? humidity : simHumi;
+  const float outLux  = lightOk ? lux : simLux;
+  const uint8_t outRain = (!dhtOk && Defaults::SIMULATE_MISSING_SENSORS && outHumi > 84.0f) ? 1U : 0U;
+
+  char errStr[24], sensorFields[128] = {};
+  const uint8_t errMask = Defaults::SIMULATE_MISSING_SENSORS ? (cameraOk ? 0 : ERR_CAM) : currentErrorMask();
+  formatErrorStr(errMask, errStr, sizeof(errStr));
 
   size_t off = 0;
-  if (dhtOk) {
+  if (dhtOk || Defaults::SIMULATE_MISSING_SENSORS) {
     off += snprintf(sensorFields + off, sizeof(sensorFields) - off,
-                    ",\"temp\":%.1f,\"humi\":%.1f", temperature, humidity);
+                    ",\"temp\":%.1f,\"humi\":%.1f", outTemp, outHumi);
   }
-  if (lightOk) {
-    snprintf(sensorFields + off, sizeof(sensorFields) - off, ",\"light\":%.1f", lux);
+  if (lightOk || Defaults::SIMULATE_MISSING_SENSORS) {
+    off += snprintf(sensorFields + off, sizeof(sensorFields) - off, ",\"light\":%.0f", outLux);
+  }
+  if (Defaults::SIMULATE_MISSING_SENSORS) {
+    snprintf(sensorFields + off, sizeof(sensorFields) - off,
+             ",\"rain\":%u,\"dust\":%.1f", outRain, simDust);
   }
 
   const uint32_t totalHeap = ESP.getHeapSize();
   const uint8_t loadPct = totalHeap ? static_cast<uint8_t>(((totalHeap - ESP.getFreeHeap()) * 100U) / totalHeap) : 20;
   const int rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : -85;
+  const uint8_t outMotion = presence ? 1U : ((Defaults::SIMULATE_MISSING_SENSORS && random(0, 4) == 0) ? 1U : 0U);
+  const uint8_t outBat = Defaults::SIMULATE_MISSING_SENSORS ? simBat : 100U;
 
-  char json[280];
+  char json[320];
   snprintf(json, sizeof(json),
-           "{\"nodeId\":\"%s\"%s,\"motion\":%u,\"bat\":100,\"rssi\":%d,"
+           "{\"nodeId\":\"%s\"%s,\"motion\":%u,\"bat\":%u,\"rssi\":%d,"
            "\"load\":%u,\"mode\":\"%s\",\"ledLevel\":%u,\"error\":\"%s\"}",
-           gNodeId, sensorFields, presence ? 1U : 0U, rssi,
+           gNodeId, sensorFields, outMotion, outBat, rssi,
            loadPct, modeToStr(lightMode), currentLedPct, errStr);
 
   if (!mqtt.connected()) {
@@ -503,7 +536,7 @@ void discoverBackendServer(bool force) {
     snprintf(cand, sizeof(cand), "http://%u.%u.%u.%u:%u",
              gw[0], gw[1], gw[2], gw[3], Defaults::BACKEND_PORT);
     if (strcmp(cand, activeBackendUrl) != 0 && checkBackendReachable(cand)) {
-      copySafe(activeBackendUrl, sizeof(activeBackendUrl), cand);
+      setBackendUrlSafe(cand);
       backendVerified = true;
       Serial.printf("[SERVER] Found Backend at Gateway: %s\n", activeBackendUrl);
       return;
@@ -518,59 +551,141 @@ void discoverBackendServer(bool force) {
       char cand[64];
       snprintf(cand, sizeof(cand), "http://%u.%u.%u.%u:%u",
                ip[0], ip[1], ip[2], ip[3], Defaults::BACKEND_PORT);
-      copySafe(activeBackendUrl, sizeof(activeBackendUrl), cand);
+      setBackendUrlSafe(cand);
       backendVerified = checkBackendReachable(activeBackendUrl);
       Serial.printf("[SERVER] Resolved %s.local -> %s\n", Defaults::BACKEND_MDNS_HOST, activeBackendUrl);
     }
   }
 }
 
+void getBackendUrlSafe(char* dst, size_t cap) {
+  portENTER_CRITICAL(&backendUrlMux);
+  copySafe(dst, cap, activeBackendUrl);
+  portEXIT_CRITICAL(&backendUrlMux);
+}
+
+void setBackendUrlSafe(const char* src) {
+  portENTER_CRITICAL(&backendUrlMux);
+  copySafe(activeBackendUrl, sizeof(activeBackendUrl), src);
+  size_t n = strlen(activeBackendUrl);
+  while (n > 0 && activeBackendUrl[n - 1] == '/') activeBackendUrl[--n] = '\0';
+  portEXIT_CRITICAL(&backendUrlMux);
+}
+
 void uploadCameraFrame() {
   captureRequested = false;
-  lastCamAt = millis();
-  if (!cameraOk || WiFi.status() != WL_CONNECTED) return;
+  if (!cameraOk || !wifiWasConnected || otaInProgress) return;
 
-  if (!backendVerified) discoverBackendServer(false);
-  if (!isConfigured(activeBackendUrl)) return;
+  static char baseUrl[160];
+  getBackendUrlSafe(baseUrl, sizeof(baseUrl));
+  if (!isConfigured(baseUrl)) return;
 
   JpegFrame jpg;
-  if (!acquireJpeg(jpg)) return;
+  if (!acquireJpeg(jpg)) {
+    ++camStatErrors;
+    return;
+  }
 
-  char url[256];
-  snprintf(url, sizeof(url), "%s/api/camera/upload?nodeId=%s&type=image", activeBackendUrl, gNodeId);
+  static char url[256];
+  snprintf(url, sizeof(url), "%s/api/camera/upload?nodeId=%s&type=image", baseUrl, gNodeId);
 
-  HTTPClient http;
-  http.setConnectTimeout(3000);
-  http.setTimeout(6000);
+  const bool isHttps = (strncmp(url, "https://", 8) == 0);
+  if (strcmp(camUploadUrl, url) != 0) {
+    camHttp.setReuse(false);
+    camHttp.end();
+    copySafe(camUploadUrl, sizeof(camUploadUrl), url);
+  }
 
-  WiFiClient net;
-  WiFiClientSecure secNet;
+  camHttp.setReuse(true);
+  camHttp.setConnectTimeout(1500);
+  camHttp.setTimeout(2500);
+
   bool begun = false;
-  if (strncmp(url, "https://", 8) == 0) {
-    secNet.setInsecure();
-    begun = http.begin(secNet, url);
+  if (isHttps) {
+    camSecNet.setInsecure();
+    camSecNet.setNoDelay(true);
+    begun = camHttp.begin(camSecNet, url);
   } else {
-    begun = http.begin(net, url);
+    camNet.setNoDelay(true);
+    begun = camHttp.begin(camNet, url);
   }
 
   if (begun) {
-    http.addHeader("Content-Type", "image/jpeg");
-    http.addHeader("X-Node-Id", gNodeId);
-    http.addHeader("ngrok-skip-browser-warning", "1");
+    camHttp.addHeader("Content-Type", "image/jpeg");
+    camHttp.addHeader("X-Node-Id", gNodeId);
+    camHttp.addHeader("Connection", "keep-alive");
+    camHttp.addHeader("ngrok-skip-browser-warning", "1");
 
-    const int code = http.POST(jpg.data, jpg.len);
-    http.end();
-
-    if (code <= 0) {
-      backendVerified = false;
-      Serial.printf("[CAM->WEB] Unreachable (%s, err=%d) -> will retry/discover\n", activeBackendUrl, code);
-    } else {
+    const int code = camHttp.POST(jpg.data, jpg.len);
+    if (code > 0) {
+      camHttp.getString();  // Drain tiny JSON body so TCP keep-alive socket stays clean for reuse
+      camHttp.end();        // Preserves open TCP socket when setReuse(true)
       backendVerified = true;
       pendingWebApproval = (code == 202);
-      Serial.printf("[CAM->WEB] HTTP %d (%u B) -> %s\n", code, static_cast<unsigned>(jpg.len), activeBackendUrl);
+      ++camStatFrames;
+      camStatBytes += jpg.len;
+    } else {
+      camHttp.setReuse(false);
+      camHttp.end();
+      camUploadUrl[0] = '\0';
+      backendVerified = false;
+      ++camStatErrors;
+      Serial.printf("[CAM->WEB] Unreachable (%s, err=%d) -> will retry/discover\n", baseUrl, code);
     }
+  } else {
+    ++camStatErrors;
   }
   releaseJpeg(jpg);
+  lastCamAt = millis();
+
+  if (camStatWindowAt == 0) camStatWindowAt = lastCamAt;
+  const uint32_t elapsed = lastCamAt - camStatWindowAt;
+  if (elapsed >= 5000UL) {
+    const float fps = (camStatFrames * 1000.0f) / static_cast<float>(elapsed);
+    const float avgKb = camStatFrames ? (static_cast<float>(camStatBytes) / camStatFrames / 1024.0f) : 0.0f;
+    Serial.printf("[CAM-STATS] %.1f FPS | avg %.1f KB | ok=%u err=%u -> %s\n",
+                  fps, avgKb, static_cast<unsigned>(camStatFrames), static_cast<unsigned>(camStatErrors), baseUrl);
+    camStatWindowAt = lastCamAt;
+    camStatFrames = 0;
+    camStatErrors = 0;
+    camStatBytes = 0;
+  }
+}
+
+// Dedicated Core 0 FreeRTOS task: isolates camera capture & HTTP Keep-Alive upload
+// from MQTT reconnects, mDNS discovery, and I2C sensor polling on Core 1.
+void cameraTask(void* /*param*/) {
+  for (;;) {
+    if (otaInProgress || !cameraOk || !wifiWasConnected || camMode == CamMode::OFF) {
+      if (!wifiWasConnected && camUploadUrl[0] != '\0') {
+        camHttp.setReuse(false);
+        camHttp.end();
+        camUploadUrl[0] = '\0';
+        lastCamAt = 0;
+      }
+      camTaskIdle = true;
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    const uint32_t now = millis();
+    bool dueCam = captureRequested;
+    if (!dueCam) {
+      const uint32_t interval = (camMode == CamMode::CONTINUOUS)
+                                    ? (pendingWebApproval ? 10000UL : Defaults::CONTINUOUS_FRAME_INTERVAL_MS)
+                                    : camIntervalMs;
+      dueCam = (lastCamAt == 0) || (now - lastCamAt >= interval);
+    }
+
+    if (dueCam) {
+      camTaskIdle = false;
+      uploadCameraFrame();
+      camTaskIdle = true;
+      vTaskDelay(pdMS_TO_TICKS(5));
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(15));
+    }
+  }
 }
 
 // ---------------- Zero-Touch Automatic Wi-Fi & MQTT ----------------
@@ -598,7 +713,6 @@ void startWifiConnect(uint32_t now) {
 void maintainNetwork(uint32_t now) {
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiWasConnected) {
-      wifiWasConnected = true;
       Serial.printf("[WIFI] Connected! IP=%s Gateway=%s RSSI=%d dBm\n",
                     WiFi.localIP().toString().c_str(),
                     WiFi.gatewayIP().toString().c_str(),
@@ -606,8 +720,8 @@ void maintainNetwork(uint32_t now) {
       mdnsReady = MDNS.begin(gNodeId);
       discoverBackendServer(true);
       lastTelemetryAt = 0;      // Push sensor data immediately
-      lastCamAt = 0;            // Push camera image immediately
-      captureRequested = true;
+      captureRequested = true;  // Signal Core 0 cameraTask to push first frame immediately
+      wifiWasConnected = true;  // Enable Core 0 streaming only after backend discovery finishes
     }
 
     if (!mqtt.connected() && isConfigured(AIO_USERNAME) && isConfigured(AIO_KEY) &&
@@ -686,12 +800,17 @@ void setup() {
 
   mqtt.setServer(Defaults::MQTT_HOST, Defaults::MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
-  mqtt.setSocketTimeout(4);
+  mqtt.setSocketTimeout(2);
   mqtt.setBufferSize(MQTT_BUF_SIZE);
 
   Serial.printf("\n[BOOT] NodeID=%s | Cam=%s(0x%02X) | DHT20=%s | BH1750=%s\n",
                 gNodeId, cameraOk ? "OK" : "FAIL", cameraPid,
                 dhtOk ? "OK" : "NO", lightOk ? "OK" : "NO");
+
+  // Launch dedicated Camera streaming task on Core 0 (12KB stack for HTTP/HTTPS TLS safety)
+  if (cameraOk) {
+    xTaskCreatePinnedToCore(cameraTask, "cam_stream", 12288, nullptr, 1, nullptr, 0);
+  }
 
   // Immediately kick off Wi-Fi connection on power-on without waiting
   startWifiConnect(millis());
@@ -703,6 +822,11 @@ void loop() {
   pollSerial();
   maintainNetwork(now);
   readSensors(now);
+
+  // Re-discover backend on Core 1 if Core 0 camera upload reported unreachable
+  if (wifiWasConnected && !backendVerified) {
+    discoverBackendServer(false);
+  }
 
   // 1. Auto-publish Sensor Telemetry -> Adafruit IO (only advance lastTelemetryAt when MQTT is connected & published)
   if (mqtt.connected()) {
@@ -718,20 +842,13 @@ void loop() {
     publishTelemetry();
   }
 
-  // 2. Auto-upload Camera JPEG -> Web Server via HTTP / HTTPS POST
-  bool dueCam = captureRequested;
-  if (!dueCam && cameraOk && WiFi.status() == WL_CONNECTED && camMode != CamMode::OFF) {
-    const uint32_t interval = (camMode == CamMode::CONTINUOUS)
-                                  ? (pendingWebApproval ? 10000UL : Defaults::CONTINUOUS_FRAME_INTERVAL_MS)
-                                  : camIntervalMs;
-    dueCam = (lastCamAt == 0) || (now - lastCamAt >= interval);
-  }
-  if (dueCam) {
-    uploadCameraFrame();
-  }
-
   if (otaRequested) {
     otaRequested = false;
+    otaInProgress = true;
+    const uint32_t waitStart = millis();
+    while (!camTaskIdle && (millis() - waitStart < 3000UL)) {
+      delay(20);
+    }
     if (WiFi.status() == WL_CONNECTED && otaUrl[0]) {
       if (strncmp(otaUrl, "https://", 8) == 0) {
         WiFiClientSecure secOta;
@@ -742,6 +859,7 @@ void loop() {
         httpUpdate.update(otaNet, otaUrl);
       }
     }
+    otaInProgress = false;
   }
 
   delay(5);

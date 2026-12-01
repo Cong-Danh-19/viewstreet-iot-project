@@ -25,15 +25,16 @@ constexpr uint16_t MQTT_PORT = 1883;
 constexpr char BACKEND_MDNS_HOST[] = "ADUY";
 constexpr uint16_t BACKEND_PORT = 3000;
 
-constexpr uint32_t SENSOR_READ_INTERVAL_MS = 2000;
+constexpr uint32_t SENSOR_READ_INTERVAL_MS = 3000;
 constexpr uint32_t TELEMETRY_PUBLISH_INTERVAL_MS = 6000;  // ~10 msg/min (<30 msg/min Adafruit Free limit)
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;       // Full 20s window for WPA2 + DHCP on hotspots
-constexpr uint32_t MQTT_RETRY_INTERVAL_MS = 5000;
+constexpr uint32_t MQTT_RETRY_INTERVAL_MS = 8000;         // Avoid thrashing Wi-Fi when broker is unreachable
 
-constexpr uint32_t DEFAULT_CAMERA_INTERVAL_SEC = 10;      // PERIODIC camera upload interval (seconds)
-constexpr uint32_t CONTINUOUS_FRAME_INTERVAL_MS = 450;    // CONTINUOUS MJPEG upload pacing (~2.2 FPS)
+constexpr uint32_t DEFAULT_CAMERA_INTERVAL_SEC = 1;       // PERIODIC camera upload interval (1s)
+constexpr uint32_t CONTINUOUS_FRAME_INTERVAL_MS = 80;     // CONTINUOUS MJPEG upload pacing (~10-12 FPS)
 constexpr float DEFAULT_LIGHT_THRESHOLD_LUX = 150.0f;
 constexpr uint32_t DEFAULT_MOTION_HOLD_SEC = 30;
+constexpr bool SIMULATE_MISSING_SENSORS = true;           // Auto-simulate temp/humi/light/dust/rain when sensors are unwired
 }  // namespace Defaults
 
 #ifndef NODE_ID
