@@ -34,6 +34,7 @@ flowchart LR
 ```
 
 **Các nút thắt nghiêm trọng trong thiết kế cũ:**
+
 1. **Chặn luồng đơn trên ESP32-CAM**: Camera, MQTT, cảm biến I2C và dò tìm mDNS chạy chung 1 vòng `loop()`. Mỗi khi MQTT mất kết nối hoặc thử kết nối lại (`setSocketTimeout(4)`), camera bị đứng cứng 2–4 giây liên tục.
 2. **Đóng/mở socket TCP trên mỗi khung hình**: Mỗi lần gọi `uploadCameraFrame()` tạo mới `HTTPClient` + `WiFiClient`, bắt tay TCP 3 bước rồi đóng kết nối (`http.end()`), tốn 150–400 ms/ảnh và dễ nghẽn bảng socket `TIME_WAIT`.
 3. **Chế độ mặc định quá chậm**: `camMode` mặc định là `PERIODIC` (10 giây/ảnh), kể cả khi chuyển `CONTINUOUS` vẫn bị giới hạn ở `450 ms`/ảnh (~2.2 FPS).
@@ -79,6 +80,7 @@ flowchart LR
 ## 2. Chi Tiết Các Thay Đổi Kỹ Thuật Theo Từng Tầng
 
 ### 2.1. Tầng Firmware ESP32-CAM (`firmware/include/config.h`, `firmware/src/main.cpp`)
+
 1. **Tách tác vụ Camera sang nhân riêng trên FreeRTOS (`Core 0`)**:
    - Khởi tạo task chuyên biệt `xTaskCreatePinnedToCore(cameraTask, "cam_stream", 8192, nullptr, 1, nullptr, 0)` chạy trên **Core 0** để chụp và đẩy ảnh liên tục.
    - Các tác vụ MQTT (`mqtt.setSocketTimeout(2)`, `MQTT_RETRY_INTERVAL_MS = 8000`), đọc cảm biến I2C (`SENSOR_READ_INTERVAL_MS = 3000`), dò tìm Backend (`discoverBackendServer`), Serial và OTA chạy độc lập trên **Core 1** (`loop()`).
@@ -94,6 +96,7 @@ flowchart LR
    - Thay vì in log trên từng khung hình (làm chậm UART), firmware gom thống kê mỗi 5 giây: `[CAM-STATS] X.X FPS | avg Y.Y KB | ok=... err=...`.
 
 ### 2.2. Tầng Backend Server (`backend/server.js`, `backend/routes/cameraRoutes.js`, `backend/services/controlService.js`)
+
 1. **Giữ kết nối HTTP Keep-Alive lâu dài & xử lý rớt gói êm (`backend/server.js`)**:
    - Tăng `server.keepAliveTimeout = 65000` và `server.headersTimeout = 66000` (mặc định của Node.js chỉ là 5 giây, khiến socket Keep-Alive của ESP32 bị đóng sớm khi ở chế độ chu kỳ).
    - Thêm middleware bắt gọn lỗi `request.aborted` / `ECONNRESET` khi ESP32 rớt gói Wi-Fi giữa chừng, tránh spam stack trace vào log Docker.
@@ -107,6 +110,7 @@ flowchart LR
    - Giãn cách phát `network_update` từ luồng camera xuống `NET_UPDATE_INTERVAL_MS = 2000 ms` để tránh kích hoạt liên hoàn truy vấn InfluxDB.
 
 ### 2.3. Tầng Frontend Web (`frontend/index.html`, `frontend/app.js`)
+
 1. **Chế độ mặc định `Luồng trực tiếp` (MJPEG)**:
    - Giao diện mở sẵn luồng HTTP MJPEG để trình duyệt giải mã trực tiếp bằng nhân C++ (không tốn CPU JavaScript cho Base64) kèm cơ chế **tự động kết nối lại sau 2 giây** nếu server khởi động lại hoặc rớt mạng tạm thời.
 2. **Hiển thị nhị phân Blob URL & FPS thực tế**:
@@ -119,15 +123,15 @@ flowchart LR
 
 ## 3. Bảng So Sánh Hiệu Năng (Trước vs. Sau Cải Tiến)
 
-| Tiêu chí kỹ thuật | Trước cải tiến | Sau cải tiến |
-|---|---|---|
-| **Kiến trúc luồng trên ESP32** | 1 luồng `loop()` dùng chung (MQTT/I2C chặn camera) | **2 nhân FreeRTOS**: Core 0 chuyên Camera, Core 1 chuyên MQTT/Cảm biến |
-| **Chế độ & chu kỳ chụp mặc định** | `PERIODIC` (10s/ảnh), `CONTINUOUS` (450 ms) | **`CONTINUOUS` (`80 ms`/ảnh)**, `PERIODIC` (`1s`/ảnh) |
-| **Kết nối HTTP từ ESP32 → Server** | Tạo mới & đóng socket TCP mỗi ảnh (+150–400 ms) | **HTTP Keep-Alive (`setReuse(true)`) + `TCP_NODELAY`** (`keepAliveTimeout = 65s`) |
-| **Ghi PostgreSQL khi stream** | Đồng bộ trên **mỗi khung hình** (chặn HTTP 200) | **RAM Cache tức thì (< 1 ms)** + ghi nền PostgreSQL mỗi **2.5s** |
-| **Truyền ảnh Server → Browser** | Base64 JSON qua Socket.IO (tăng 33% dung lượng) | **HTTP MJPEG mặc định (có Backpressure)** + **Binary `Blob`** qua `io.volatile` |
-| **Tác động khi mất MQTT** | Camera đứng hình 2–4 giây mỗi chu kỳ thử lại | **Không ảnh hưởng** (Camera chạy độc lập trên Core 0) |
-| **Tốc độ hiển thị thực tế** | ~0.1 – 2 FPS, giật cục và dễ trễ dồn | **~8 – 12 FPS** (OV2640 QVGA trên Wi-Fi LAN ổn định) |
+| Tiêu chí kỹ thuật                           | Trước cải tiến                                           | Sau cải tiến                                                                                      |
+| ----------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| **Kiến trúc luồng trên ESP32**        | 1 luồng `loop()` dùng chung (MQTT/I2C chặn camera)      | **2 nhân FreeRTOS**: Core 0 chuyên Camera, Core 1 chuyên MQTT/Cảm biến                   |
+| **Chế độ & chu kỳ chụp mặc định** | `PERIODIC` (10s/ảnh), `CONTINUOUS` (450 ms)             | **`CONTINUOUS` (`80 ms`/ảnh)**, `PERIODIC` (`1s`/ảnh)                               |
+| **Kết nối HTTP từ ESP32 → Server**    | Tạo mới & đóng socket TCP mỗi ảnh (+150–400 ms)       | **HTTP Keep-Alive (`setReuse(true)`) + `TCP_NODELAY`** (`keepAliveTimeout = 65s`)       |
+| **Ghi PostgreSQL khi stream**             | Đồng bộ trên **mỗi khung hình** (chặn HTTP 200) | **RAM Cache tức thì (< 1 ms)** + ghi nền PostgreSQL mỗi **2.5s**                    |
+| **Truyền ảnh Server → Browser**        | Base64 JSON qua Socket.IO (tăng 33% dung lượng)           | **HTTP MJPEG mặc định (có Backpressure)** + **Binary `Blob`** qua `io.volatile` |
+| **Tác động khi mất MQTT**             | Camera đứng hình 2–4 giây mỗi chu kỳ thử lại        | **Không ảnh hưởng** (Camera chạy độc lập trên Core 0)                                |
+| **Tốc độ hiển thị thực tế**        | ~0.1 – 2 FPS, giật cục và dễ trễ dồn                  | **~8 – 12 FPS** (OV2640 QVGA trên Wi-Fi LAN ổn định)                                     |
 
 ---
 
