@@ -8,6 +8,8 @@
 #include <PubSubClient.h>
 #include <DFRobot_DHT20.h>
 #include <BH1750.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
 #include "esp_camera.h"
 #include "img_converters.h"
 #include "soc/soc.h"
@@ -44,6 +46,8 @@ WiFiClientSecure camSecNet;
 HTTPClient camHttp;
 DFRobot_DHT20 dht(&sensorWire, 0x38);
 BH1750 light;
+OneWire oneWireBus(Pins::DS18B20_PIN >= 0 ? Pins::DS18B20_PIN : 14);
+DallasTemperature ds18b20(&oneWireBus);
 
 char gNodeId[40] = {};
 char activeBackendUrl[160] = {};
@@ -55,7 +59,10 @@ char serialBuf[160] = {};
 size_t serialLen = 0;
 
 float temperature = NAN, humidity = NAN, lux = NAN;
-bool presence = false, dhtReady = false, dhtOk = false;
+bool presence = false, lastPresence = false, pirRawState = false;
+uint32_t pirRawChangedAt = 0;
+bool dhtReady = false, dhtOk = false;
+bool ds18Ready = false, ds18Ok = false, ds18Requested = false;
 bool lightReady = false, lightOk = false, cameraOk = false;
 uint8_t bh1750Addr = 0x23;
 uint16_t cameraPid = 0;
@@ -236,61 +243,132 @@ void applyLedOutput() {
   switch (lightMode) {
     case LightMode::EMERGENCY: currentLedPct = 100; break;
     case LightMode::MANUAL:    currentLedPct = manualLedPct; break;
-    case LightMode::ECO:       currentLedPct = isDark ? (recentMotion ? 70 : 15) : 0; break;
-    default:                   currentLedPct = isDark ? (recentMotion ? 100 : 30) : 0; break;
+    case LightMode::ECO:       currentLedPct = (isDark && recentMotion) ? 70 : 0; break;
+    default:                   currentLedPct = recentMotion ? 100 : 0; break;  // AUTO: Bật khi PIR HIGH và giữ thêm 10s sau khi LOW
   }
   if (Pins::STREET_LED >= 0) {
-    ledcWriteChannel(LED_LEDC_CH, (static_cast<uint32_t>(currentLedPct) * 255U) / 100U);
+    // Soft PWM cap (8/255 ≈ 3%) since the ESP32-CAM onboard Flash LED is a high-power 1W LED
+    const uint32_t duty = (static_cast<uint32_t>(currentLedPct) * 8U) / 100U;
+    ledcWriteChannel(LED_LEDC_CH, duty);
   }
 }
 
 void initSensors() {
-  sensorWire.begin(Pins::I2C_SDA, Pins::I2C_SCL, 100000);
-  sensorWire.setTimeOut(50);
-  if (i2cAck(0x38)) {
-    dhtReady = (dht.begin() == 0);
+  if (Pins::I2C_SDA >= 0 && Pins::I2C_SCL >= 0) {
     sensorWire.begin(Pins::I2C_SDA, Pins::I2C_SCL, 100000);
     sensorWire.setTimeOut(50);
-  }
-  if (i2cAck(0x23) || i2cAck(0x5C)) {
-    bh1750Addr = i2cAck(0x23) ? 0x23 : 0x5C;
-    lightReady = light.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, bh1750Addr, &sensorWire);
-  }
-}
-
-void readSensors(uint32_t now) {
-  if (lastSensorAt != 0 && now - lastSensorAt < Defaults::SENSOR_READ_INTERVAL_MS) return;
-  lastSensorAt = now;
-
-  presence = (digitalRead(Pins::PRESENCE) == (Pins::PRESENCE_ACTIVE_LOW ? LOW : HIGH));
-  if (presence) lastMotionAt = now;
-
-  if (i2cAck(0x38)) {
-    if (!dhtReady) {
+    if (i2cAck(0x38)) {
       dhtReady = (dht.begin() == 0);
       sensorWire.begin(Pins::I2C_SDA, Pins::I2C_SCL, 100000);
       sensorWire.setTimeOut(50);
     }
-    const float t = dht.getTemperature();
-    const float rawH = dht.getHumidity();
-    const float h = (isfinite(rawH) && rawH >= 0.0f && rawH <= 1.0f) ? (rawH * 100.0f) : rawH;
-    dhtOk = isfinite(t) && isfinite(h) && t > -40.0f && t < 85.0f && h >= 0.0f && h <= 100.0f;
-    if (dhtOk) { temperature = t; humidity = h; }
-  } else {
-    dhtReady = dhtOk = false;
+    if (i2cAck(0x23) || i2cAck(0x5C)) {
+      bh1750Addr = i2cAck(0x23) ? 0x23 : 0x5C;
+      lightReady = light.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, bh1750Addr, &sensorWire);
+    }
   }
 
-  if (i2cAck(bh1750Addr)) {
-    if (!lightReady) lightReady = light.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, bh1750Addr, &sensorWire);
-    if (lightReady) {
-      const float lv = light.readLightLevel();
-      lightOk = isfinite(lv) && lv >= 0.0f;
-      if (lightOk) lux = lv;
-    } else {
-      lightOk = false;
+  if (Pins::DS18B20_PIN >= 0) {
+    pinMode(Pins::DS18B20_PIN, INPUT_PULLUP);
+    ds18b20.begin();
+    const uint8_t count = ds18b20.getDeviceCount();
+    ds18Ready = (count > 0);
+    if (ds18Ready) {
+      ds18b20.setResolution(11);
+      ds18b20.setWaitForConversion(true);
+      ds18b20.requestTemperatures();
+      const float t = ds18b20.getTempCByIndex(0);
+      if (isfinite(t) && t != DEVICE_DISCONNECTED_C && t > -40.0f && t < 85.0f) {
+        temperature = t;
+        ds18Ok = true;
+      }
+      ds18b20.setWaitForConversion(false);
+      ds18b20.requestTemperatures();
+      ds18Requested = true;
     }
-  } else {
-    lightReady = lightOk = false;
+  }
+}
+
+void readSensors(uint32_t now) {
+  // Poll PIR continuously with 150ms debounce to prevent flicker from brief voltage/EMI noise
+  const bool raw = (digitalRead(Pins::PRESENCE) == (Pins::PRESENCE_ACTIVE_LOW ? LOW : HIGH));
+  if (raw != pirRawState) {
+    pirRawState = raw;
+    pirRawChangedAt = now;
+  } else if (raw != presence && (now - pirRawChangedAt >= 150UL)) {
+    presence = raw;
+    if (presence) lastMotionAt = now;
+    lastPresence = presence;
+    Serial.printf("[PIR IO%d] %s\n", Pins::PRESENCE, presence ? "MOTION DETECTED (1)" : "CLEAR (0)");
+    applyLedOutput();
+  } else if (presence) {
+    lastMotionAt = now;
+  } else if (currentLedPct > 0 && lastMotionAt != 0 && (now - lastMotionAt >= motionHoldMs)) {
+    applyLedOutput();
+  }
+
+  if (lastSensorAt != 0 && now - lastSensorAt < Defaults::SENSOR_READ_INTERVAL_MS) return;
+  lastSensorAt = now;
+
+  if (Pins::DS18B20_PIN >= 0) {
+    if (!ds18Ready) {
+      ds18b20.begin();
+      ds18Ready = (ds18b20.getDeviceCount() > 0);
+      if (ds18Ready) {
+        ds18b20.setResolution(11);
+        ds18b20.setWaitForConversion(false);
+        ds18b20.requestTemperatures();
+        ds18Requested = true;
+      }
+    } else {
+      if (ds18Requested) {
+        const float t = ds18b20.getTempCByIndex(0);
+        if (isfinite(t) && t != DEVICE_DISCONNECTED_C && t > -40.0f && t < 85.0f) {
+          temperature = t;
+          ds18Ok = true;
+        } else {
+          ds18Ok = false;
+          ds18Ready = (ds18b20.getDeviceCount() > 0);
+        }
+      }
+      if (ds18Ready) {
+        ds18b20.requestTemperatures();
+        ds18Requested = true;
+      }
+    }
+  }
+
+  if (Pins::I2C_SDA >= 0 && Pins::I2C_SCL >= 0) {
+    if (i2cAck(0x38)) {
+      if (!dhtReady) {
+        dhtReady = (dht.begin() == 0);
+        sensorWire.begin(Pins::I2C_SDA, Pins::I2C_SCL, 100000);
+        sensorWire.setTimeOut(50);
+      }
+      const float t = dht.getTemperature();
+      const float rawH = dht.getHumidity();
+      const float h = (isfinite(rawH) && rawH >= 0.0f && rawH <= 1.0f) ? (rawH * 100.0f) : rawH;
+      dhtOk = isfinite(t) && isfinite(h) && t > -40.0f && t < 85.0f && h >= 0.0f && h <= 100.0f;
+      if (dhtOk) {
+        if (!ds18Ok) temperature = t;
+        humidity = h;
+      }
+    } else {
+      dhtReady = dhtOk = false;
+    }
+
+    if (i2cAck(bh1750Addr)) {
+      if (!lightReady) lightReady = light.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, bh1750Addr, &sensorWire);
+      if (lightReady) {
+        const float lv = light.readLightLevel();
+        lightOk = isfinite(lv) && lv >= 0.0f;
+        if (lightOk) lux = lv;
+      } else {
+        lightOk = false;
+      }
+    } else {
+      lightReady = lightOk = false;
+    }
   }
 
   applyLedOutput();
@@ -439,7 +517,8 @@ bool publishTelemetry() {
     if (random(0, 10) == 0 && simBat > 30) --simBat;
   }
 
-  const float outTemp = dhtOk ? temperature : simTemp;
+  const bool tempOk = ds18Ok || dhtOk;
+  const float outTemp = tempOk ? temperature : simTemp;
   const float outHumi = dhtOk ? humidity : simHumi;
   const float outLux  = lightOk ? lux : simLux;
   const uint8_t outRain = (!dhtOk && Defaults::SIMULATE_MISSING_SENSORS && outHumi > 84.0f) ? 1U : 0U;
@@ -449,9 +528,11 @@ bool publishTelemetry() {
   formatErrorStr(errMask, errStr, sizeof(errStr));
 
   size_t off = 0;
+  if (tempOk || Defaults::SIMULATE_MISSING_SENSORS) {
+    off += snprintf(sensorFields + off, sizeof(sensorFields) - off, ",\"temp\":%.1f", outTemp);
+  }
   if (dhtOk || Defaults::SIMULATE_MISSING_SENSORS) {
-    off += snprintf(sensorFields + off, sizeof(sensorFields) - off,
-                    ",\"temp\":%.1f,\"humi\":%.1f", outTemp, outHumi);
+    off += snprintf(sensorFields + off, sizeof(sensorFields) - off, ",\"humi\":%.1f", outHumi);
   }
   if (lightOk || Defaults::SIMULATE_MISSING_SENSORS) {
     off += snprintf(sensorFields + off, sizeof(sensorFields) - off, ",\"light\":%.0f", outLux);
@@ -464,7 +545,7 @@ bool publishTelemetry() {
   const uint32_t totalHeap = ESP.getHeapSize();
   const uint8_t loadPct = totalHeap ? static_cast<uint8_t>(((totalHeap - ESP.getFreeHeap()) * 100U) / totalHeap) : 20;
   const int rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : -85;
-  const uint8_t outMotion = presence ? 1U : ((Defaults::SIMULATE_MISSING_SENSORS && random(0, 4) == 0) ? 1U : 0U);
+  const uint8_t outMotion = presence ? 1U : 0U;
   const uint8_t outBat = Defaults::SIMULATE_MISSING_SENSORS ? simBat : 100U;
 
   char json[320];
@@ -759,10 +840,12 @@ void pollSerial() {
     if (c == '\n') {
       serialBuf[serialLen] = '\0';
       if (strcasecmp(serialBuf, "STATUS") == 0) {
-        Serial.printf("[STATUS] NodeID=%s WiFi=%s(%s) MQTT=%d Server=%s Cam=%d(0x%02X) DHT=%d LUX=%d\n",
+        Serial.printf("[STATUS] NodeID=%s WiFi=%s(%s) MQTT=%d Server=%s Cam=%d(0x%02X) DS18B20=%d(%.2fC) PIR(IO%d)=%d DHT=%d LUX=%d\n",
                       gNodeId, WiFi.status() == WL_CONNECTED ? "OK" : "NO",
                       WiFi.localIP().toString().c_str(), mqtt.connected(),
-                      activeBackendUrl, cameraOk, cameraPid, dhtOk, lightOk);
+                      activeBackendUrl, cameraOk, cameraPid,
+                      ds18Ok, ds18Ok ? temperature : -127.0f,
+                      Pins::PRESENCE, presence ? 1 : 0, dhtOk, lightOk);
       } else if (strcasecmp(serialBuf, "CAPTURE") == 0) {
         captureRequested = true;
       } else if (strcasecmp(serialBuf, "TELEMETRY") == 0) {
@@ -788,7 +871,7 @@ void setup() {
 
   // Ensure GPIO0 internal pull-up is active before camera XCLK attaches
   pinMode(0, INPUT_PULLUP);
-  pinMode(Pins::PRESENCE, INPUT_PULLUP);
+  pinMode(Pins::PRESENCE, Pins::PRESENCE_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
   if (Pins::STREET_LED >= 0) {
     ledcAttachChannel(Pins::STREET_LED, 5000, 8, LED_LEDC_CH);
     ledcWriteChannel(LED_LEDC_CH, 0);
@@ -803,9 +886,10 @@ void setup() {
   mqtt.setSocketTimeout(2);
   mqtt.setBufferSize(MQTT_BUF_SIZE);
 
-  Serial.printf("\n[BOOT] NodeID=%s | Cam=%s(0x%02X) | DHT20=%s | BH1750=%s\n",
+  Serial.printf("\n[BOOT] NodeID=%s | Cam=%s(0x%02X) | DS18B20(IO%d)=%s(%.2fC) | PIR(IO%d)=%d\n",
                 gNodeId, cameraOk ? "OK" : "FAIL", cameraPid,
-                dhtOk ? "OK" : "NO", lightOk ? "OK" : "NO");
+                Pins::DS18B20_PIN, ds18Ok ? "OK" : "NO", ds18Ok ? temperature : -127.0f,
+                Pins::PRESENCE, presence ? 1 : 0);
 
   // Launch dedicated Camera streaming task on Core 0 (12KB stack for HTTP/HTTPS TLS safety)
   if (cameraOk) {
