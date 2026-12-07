@@ -30,9 +30,9 @@ function connect() {
     client.on('connect', () => {
         connected = true;
         console.log('[MQTT] Đã kết nối tới Adafruit IO.');
-        client.subscribe([FEEDS.telemetry, FEEDS.control], (err) => {
+        client.subscribe([FEEDS.telemetry], (err) => {
             if (err) console.error('[MQTT] Lỗi subscribe:', err.message);
-            else console.log(`[MQTT] Đã lắng nghe: ${FEEDS.telemetry}, ${FEEDS.control}`);
+            else console.log(`[MQTT] Đã lắng nghe: ${FEEDS.telemetry}`);
         });
     });
 

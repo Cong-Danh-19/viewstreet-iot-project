@@ -7,6 +7,9 @@ const routingService = require('../services/routingService');
 
 module.exports = function registerMqttHandlers(io) {
     adafruit.onMessage(async (topic, payloadBuffer) => {
+        // Bỏ qua các gói lệnh điều khiển do chính Backend gửi lên feed control
+        if (topic === adafruit.FEEDS.control) return;
+
         let data;
         try {
             data = JSON.parse(payloadBuffer.toString('utf8'));
@@ -42,6 +45,9 @@ module.exports = function registerMqttHandlers(io) {
         // 4. Cập nhật trạng thái live & ghi vào InfluxDB
         const updated = await stateManager.updateNode(nodeId, data);
         if (!updated) return;
+
+        const n = updated.node;
+        console.log(`[MQTT][${nodeId}] Temp=${n.temp}°C Humi=${n.humi}% Light=${n.light}Lux PIR=${n.motion} LED=${n.ledLevel}% Err=${n.error}`);
 
         // 5. Đánh thức 3 node trung gian & đồng bộ đồ thị định tuyến đa chặng
         routingService.wakeRelays(stateManager);

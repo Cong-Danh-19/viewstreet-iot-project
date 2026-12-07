@@ -2,3 +2,8 @@ node_modules/
 .env
 .DS_Store
 backend/data/images/
+
+# Ignore all Markdown files except README.md
+*.md
+!README.md
+!**/README.md

@@ -301,9 +301,10 @@ function renderChart(history) {
     if (!canvas || typeof Chart === 'undefined') return;
     const ctx = canvas.getContext('2d');
     const labels = (history || []).map((h) => h.time);
-    const temps = (history || []).map((h) => h.temp);
-    const humis = (history || []).map((h) => h.humi);
-    const bats = (history || []).map((h) => h.bat);
+    const lights = (history || []).map((h) => h.light ?? 0);
+    const temps = (history || []).map((h) => h.temp ?? 0);
+    const humis = (history || []).map((h) => h.humi ?? 0);
+    const bats = (history || []).map((h) => h.bat ?? 100);
 
     if (sensorChart) sensorChart.destroy();
     sensorChart = new Chart(ctx, {
@@ -311,18 +312,35 @@ function renderChart(history) {
         data: {
             labels,
             datasets: [
-                { label: 'Nhiệt độ (°C)', data: temps, borderColor: '#fb7185', tension: 0.3 },
-                { label: 'Độ ẩm (%)', data: humis, borderColor: '#38bdf8', tension: 0.3 },
-                { label: 'Pin (%)', data: bats, borderColor: '#a3e635', tension: 0.3 },
+                { label: 'Ánh sáng (Lux)', data: lights, borderColor: '#fbbf24', backgroundColor: 'rgba(251,191,36,0.12)', yAxisID: 'yLux', tension: 0.3, fill: true },
+                { label: 'Nhiệt độ (°C)', data: temps, borderColor: '#fb7185', yAxisID: 'y', tension: 0.3 },
+                { label: 'Độ ẩm (%)', data: humis, borderColor: '#38bdf8', yAxisID: 'y', tension: 0.3 },
+                { label: 'Pin (%)', data: bats, borderColor: '#a3e635', yAxisID: 'y', tension: 0.3 },
             ],
         },
         options: {
             responsive: true,
             maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
             plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
             scales: {
                 x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 } },
-                y: { ticks: { color: '#94a3b8' } },
+                y: {
+                    type: 'linear',
+                    position: 'left',
+                    suggestedMin: 0,
+                    suggestedMax: 100,
+                    ticks: { color: '#94a3b8' },
+                    title: { display: true, text: '°C / %', color: '#94a3b8', font: { size: 10 } },
+                },
+                yLux: {
+                    type: 'linear',
+                    position: 'right',
+                    suggestedMin: 0,
+                    grid: { drawOnChartArea: false },
+                    ticks: { color: '#fbbf24' },
+                    title: { display: true, text: 'Lux (BH1750)', color: '#fbbf24', font: { size: 10 } },
+                },
             },
         },
     });
@@ -585,6 +603,11 @@ socket.on('init_state', (data) => {
     networkState = data.networkState || {};
     pendingNodes = data.pendingNodes || [];
     controlSchema = data.controlSchema || {};
+    // Ưu tiên tự động chọn node phần cứng thật (ví dụ ESP32-CAM) thay vì node relay mặc định khi mới mở trang
+    const edgeIds = Object.keys(networkState).filter((id) => id !== 'links' && id !== 'gateway' && !RELAY_IDS.includes(id));
+    if (edgeIds.length > 0 && RELAY_IDS.includes(selectedNodeId)) {
+        selectedNodeId = edgeIds.find((id) => networkState[id] && networkState[id].online) || edgeIds[0];
+    }
     renderNodeList();
     renderPendingList();
     renderControls();
@@ -639,6 +662,37 @@ socket.on('camera_frame', (frame) => {
             img.classList.remove('hidden');
             placeholder.classList.add('hidden');
         }
+    }
+});
+
+socket.on('sensor_update', (node) => {
+    if (!node || !node.id) return;
+    logEvent(
+        `[${node.id}] Temp=${node.temp ?? '--'}°C | Humi=${node.humi ?? '--'}% | Light=${node.light ?? '--'} Lux | PIR=${node.motion ? 1 : 0} | LED=${node.ledLevel ?? 0}% | Err=${node.error || 'OK'}`,
+        node.error && node.error !== 'OK' ? 'alert' : 'ok'
+    );
+    // Cập nhật trực tiếp điểm mới lên biểu đồ chuỗi thời gian của node đang xem
+    if (node.id === selectedNodeId && sensorChart) {
+        const d = sensorChart.data;
+        d.labels.push(new Date().toLocaleTimeString('vi-VN'));
+        if (d.datasets[0]) d.datasets[0].data.push(node.light ?? 0);
+        if (d.datasets[1]) d.datasets[1].data.push(node.temp ?? 0);
+        if (d.datasets[2]) d.datasets[2].data.push(node.humi ?? 0);
+        if (d.datasets[3]) d.datasets[3].data.push(node.bat ?? 100);
+        if (d.labels.length > 50) {
+            d.labels.shift();
+            d.datasets.forEach((ds) => ds.data.shift());
+        }
+        sensorChart.update('none');
+    }
+});
+
+socket.on('control_ack', (ack) => {
+    if (!ack) return;
+    if (ack.status === 'ACKED') {
+        logEvent(`[ACK] ${ack.nodeId} đã thực thi thành công lệnh ${ack.cmdId}.`, 'ok');
+    } else {
+        logEvent(`[ACK] Lệnh ${ack.cmdId} tới ${ack.nodeId}: ${ack.status}`, 'warn');
     }
 });
 
