@@ -52,7 +52,33 @@ constexpr bool DHT11_FALLBACK_FIXED = true;               // Use fixed ambient t
 constexpr float DHT11_FALLBACK_TEMP_C = 28.5f;            // Fixed normal ambient temperature (°C)
 constexpr float DHT11_FALLBACK_HUMI_PCT = 65.0f;          // Fixed normal ambient humidity (%)
 constexpr bool DHT20_ENABLED = false;
+
+// ESP-NOW Multi-Hop Mesh Parameters
+constexpr bool MESH_ENABLED = true;
+constexpr uint32_t MESH_BEACON_INTERVAL_MS = 3000;        // Route advertisement beacon period
+constexpr uint32_t MESH_ROUTE_TIMEOUT_MS = 12000;         // Expire neighbor route after 4 missed beacons
+constexpr uint32_t MESH_CHANNEL_SCAN_STEP_MS = 320;       // Offline node channel scan dwell time (CH 1..13)
+constexpr uint8_t MESH_DEFAULT_TTL = 5;                   // Max hop limit to prevent infinite loops
+constexpr uint8_t MESH_MAX_HOPS = 5;                      // Max upstream hop count accepted in routing table
 }  // namespace Defaults
+
+// Multi-hop Node Roles:
+//   0 = GATEWAY (Dual-role: local sensors/camera + Wi-Fi/MQTT + ESP-NOW Root Sink)
+//   1 = RELAY   (Offline node: local sensors/LED + forwards other nodes' packets via ESP-NOW)
+//   2 = LEAF    (Offline endpoint: local sensors/LED + transmits own packets via ESP-NOW)
+enum class MeshRole : uint8_t {
+  GATEWAY = 0,
+  RELAY = 1,
+  LEAF = 2
+};
+
+#ifndef MESH_ROLE_DEFAULT
+#define MESH_ROLE_DEFAULT 0
+#endif
+
+#ifndef ENABLE_CAMERA
+#define ENABLE_CAMERA 1
+#endif
 
 #ifndef NODE_ID
 #define NODE_ID "AUTO"

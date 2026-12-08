@@ -10,10 +10,13 @@
 #include "PIRManager.h"
 #include "CameraManager.h"
 #include "LEDManager.h"
+#include "ESPNowMeshManager.h"
 
 class MQTTManager {
  public:
   MQTTManager() : mqtt_(mqttNet_) {}
+
+  void setMeshManager(ESPNowMeshManager* mesh) { mesh_ = mesh; }
 
   void begin(const char* nodeId, WiFiManager* wifi, CameraManager* cam, LEDManager* led) {
     instance_ = this;
@@ -85,7 +88,7 @@ class MQTTManager {
     }
 
     char errStr[48];
-    sensors.formatErrorString(cam_ && cam_->isOk(), errStr, sizeof(errStr));
+    sensors.formatErrorString(cam_ ? cam_->isOk() : true, errStr, sizeof(errStr));
 
     const uint32_t totalHeap = ESP.getHeapSize();
     const uint8_t loadPct = totalHeap ? static_cast<uint8_t>(((totalHeap - ESP.getFreeHeap()) * 100U) / totalHeap) : 20;
@@ -113,6 +116,55 @@ class MQTTManager {
     return ok;
   }
 
+  // Publish pre-formatted JSON telemetry or ACK forwarded from remote ESP-NOW mesh nodes
+  bool publishRawTelemetry(const char* json) {
+    if (!json || json[0] == '\0') return false;
+    if (!mqtt_.connected()) {
+      DebugManager::logNetworkError("MESH->MQTT", "(MQTT offline, queued retry) %s", json);
+      return false;
+    }
+    const bool ok = mqtt_.publish(topicTelemetry_, json);
+    if (ok) {
+      DebugManager::log("MESH->MQTT", "Forwarded remote packet | %s", json);
+    } else {
+      DebugManager::logNetworkError("MESH->MQTT", "Forward publish failed | %s", json);
+    }
+    return ok;
+  }
+
+  // Apply control JSON received over ESP-NOW multi-hop on offline RELAY / LEAF nodes
+  bool applyMeshControl(const char* msg, char* outCmdId, size_t cmdIdCap) {
+    if (outCmdId && cmdIdCap > 0) outCmdId[0] = '\0';
+    if (!msg || *msg != '{') return false;
+
+    char type[16] = {}, cmd[32] = {};
+    if (jsonStr(msg, "type", type, sizeof(type)) && strcmp(type, "ack") == 0) return false;
+    if (strcmp(type, "sync") == 0) {
+      applyConfigJson(msg);
+      return true;
+    }
+
+    if (outCmdId && cmdIdCap > 0) {
+      jsonStr(msg, "cmdId", outCmdId, cmdIdCap);
+    }
+    jsonStr(msg, "command", cmd, sizeof(cmd));
+
+    if (strcmp(cmd, "set_mode") == 0 || strcmp(cmd, "set_led") == 0 || strcmp(cmd, "set_threshold") == 0) {
+      applyConfigJson(msg);
+      return true;
+    }
+    if (strcmp(cmd, "set_camera") == 0) {
+      applyConfigJson(msg);
+      if (cam_ && cam_->mode() != CamMode::OFF) cam_->requestCapture();
+      return true;
+    }
+    if (strcmp(cmd, "capture") == 0) {
+      if (cam_) cam_->requestCapture();
+      return cam_ != nullptr;
+    }
+    return false;
+  }
+
   void handleControl(const char* msg) {
     while (*msg == ' ') ++msg;
     if (*msg == '\0') return;
@@ -126,7 +178,13 @@ class MQTTManager {
 
     char type[16] = {}, target[40] = {}, cmdId[40] = {}, cmd[32] = {};
     if (jsonStr(msg, "type", type, sizeof(type)) && strcmp(type, "ack") == 0) return;
-    if (jsonStr(msg, "nodeId", target, sizeof(target)) && target[0] && strcmp(target, nodeId_) != 0) return;
+    if (jsonStr(msg, "nodeId", target, sizeof(target)) && target[0] && strcmp(target, nodeId_) != 0) {
+      // On GATEWAY, forward downlink commands addressed to remote offline nodes into the ESP-NOW mesh
+      if (mesh_ && mesh_->role() == MeshRole::GATEWAY) {
+        mesh_->sendControlToMesh(target, msg);
+      }
+      return;
+    }
 
     if (strcmp(type, "sync") == 0) {
       applyConfigJson(msg);
@@ -262,6 +320,7 @@ class MQTTManager {
   WiFiManager* wifi_ = nullptr;
   CameraManager* cam_ = nullptr;
   LEDManager* led_ = nullptr;
+  ESPNowMeshManager* mesh_ = nullptr;
 
   char nodeId_[40] = {};
   char topicTelemetry_[96] = {};
