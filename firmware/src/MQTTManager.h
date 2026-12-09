@@ -64,6 +64,7 @@ class MQTTManager {
   void publishTelemetryIfDue(uint32_t now, const SensorManager& sensors, const PIRManager& pir) {
     if (!mqtt_.connected()) return;
     if (lastTelemetryAt_ != 0 && (now - lastTelemetryAt_ < Defaults::TELEMETRY_PUBLISH_INTERVAL_MS)) return;
+    if (lastAnyPublishAt_ != 0 && (now - lastAnyPublishAt_ < 1200UL)) return;
 
     if (publishTelemetry(sensors, pir)) {
       lastTelemetryAt_ = now;
@@ -109,6 +110,7 @@ class MQTTManager {
     }
     const bool ok = mqtt_.publish(topicTelemetry_, json);
     if (ok) {
+      lastAnyPublishAt_ = millis();
       DebugManager::log("MQTT", "Telemetry published | %s", json);
     } else {
       DebugManager::logNetworkError("MQTT", "Publish failed | %s", json);
@@ -120,11 +122,15 @@ class MQTTManager {
   bool publishRawTelemetry(const char* json) {
     if (!json || json[0] == '\0') return false;
     if (!mqtt_.connected()) {
-      DebugManager::logNetworkError("MESH->MQTT", "(MQTT offline, queued retry) %s", json);
       return false;
+    }
+    const uint32_t now = millis();
+    if (lastAnyPublishAt_ != 0 && (now - lastAnyPublishAt_ < 1200UL)) {
+      return false;  // Keep queued in mesh outbox until >= 1.2s pacing gap elapses
     }
     const bool ok = mqtt_.publish(topicTelemetry_, json);
     if (ok) {
+      lastAnyPublishAt_ = now;
       DebugManager::log("MESH->MQTT", "Forwarded remote packet | %s", json);
     } else {
       DebugManager::logNetworkError("MESH->MQTT", "Forward publish failed | %s", json);
@@ -329,5 +335,6 @@ class MQTTManager {
 
   uint32_t lastRetryAt_ = 0;
   uint32_t lastTelemetryAt_ = 0;
+  uint32_t lastAnyPublishAt_ = 0;
   bool otaRequested_ = false;
 };

@@ -67,6 +67,7 @@ async function updateNode(id, data) {
     const next = {
         ...current,
         ...fields,
+        note: fields.note || null,
         id,
         name: current.name,
         online: true,

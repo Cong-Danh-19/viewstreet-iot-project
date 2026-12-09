@@ -89,7 +89,7 @@ struct __attribute__((packed)) ControlPkt {
   MeshHeader hdr;
   char srcNodeId[24];
   char targetNodeId[24];
-  char jsonPayload[180];
+  char jsonPayload[194];
 };
 
 struct __attribute__((packed)) AckPkt {
@@ -319,24 +319,17 @@ class ESPNowMeshManager {
     initHeader(pkt.hdr, MeshProto::PKT_CONTROL, Defaults::MESH_DEFAULT_TTL);
     DebugManager::copySafe(pkt.srcNodeId, sizeof(pkt.srcNodeId), nodeId_);
     DebugManager::copySafe(pkt.targetNodeId, sizeof(pkt.targetNodeId), targetNodeId);
-    DebugManager::copySafe(pkt.jsonPayload, sizeof(pkt.jsonPayload), jsonPayload);
+    compactControlJson(pkt.jsonPayload, sizeof(pkt.jsonPayload), jsonPayload);
 
     rememberPacket(pkt.srcNodeId, pkt.hdr.seqId, pkt.hdr.pktType);
 
-    // Check if target is a direct 1-hop neighbor; if so unicast, else broadcast for multi-hop flood
-    const uint8_t* dstMac = BROADCAST_MAC;
-    for (size_t i = 0; i < MAX_NEIGHBORS; ++i) {
-      if (neighbors_[i].used && strcmp(neighbors_[i].nodeId, targetNodeId) == 0) {
-        ensurePeer(neighbors_[i].mac);
-        dstMac = neighbors_[i].mac;
-        break;
-      }
-    }
-
-    const esp_err_t err = esp_now_send(dstMac, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
+    // Always broadcast PKT_CONTROL so both 1-hop neighbors and multi-hop RELAYs receive and route it
+    ensurePeer(BROADCAST_MAC);
+    const esp_err_t err = esp_now_send(BROADCAST_MAC, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
     if (err == ESP_OK) {
       ++txPackets_;
-      DebugManager::log("MESH-TX", "Dispatched CONTROL seq=%u target=%s", pkt.hdr.seqId, pkt.targetNodeId);
+      DebugManager::log("MESH-TX", "Dispatched CONTROL seq=%u target=%s payload=%s",
+                        pkt.hdr.seqId, pkt.targetNodeId, pkt.jsonPayload);
       return true;
     }
     DebugManager::logNetworkError("MESH-TX", "CONTROL send failed (0x%X)", static_cast<unsigned>(err));
@@ -717,6 +710,24 @@ class ESPNowMeshManager {
     }
   }
 
+  // Strip redundant `"ts":1234567890123` field from backend MQTT JSON so payload fits cleanly in 194B
+  static void compactControlJson(char* dst, size_t cap, const char* src) {
+    const char* tsPos = strstr(src, ",\"ts\":");
+    if (!tsPos) {
+      DebugManager::copySafe(dst, cap, src);
+      return;
+    }
+    const char* p = tsPos + 6;
+    while (*p == ' ' || (*p >= '0' && *p <= '9')) ++p;
+    const size_t prefixLen = static_cast<size_t>(tsPos - src);
+    if (prefixLen + strlen(p) + 1 <= cap) {
+      memcpy(dst, src, prefixLen);
+      strcpy(dst + prefixLen, p);
+    } else {
+      DebugManager::copySafe(dst, cap, src);
+    }
+  }
+
   static void sanitizeJsonStr(char* dst, size_t cap, const char* src, size_t maxSrcLen) {
     if (cap == 0) return;
     size_t j = 0;
@@ -957,7 +968,10 @@ class ESPNowMeshManager {
         sendAckUpstream(cmdId, ok);
       }
       if (strcmp(pkt.targetNodeId, nodeId_) == 0) {
-        lastTelemetryAt_ = 0;  // Immediately push updated LED/mode state back to Gateway
+        // Schedule updated telemetry 250ms after PKT_ACK so ACK and TELEMETRY frames don't collide
+        lastTelemetryAt_ = (now > Defaults::TELEMETRY_PUBLISH_INTERVAL_MS)
+                               ? (now - Defaults::TELEMETRY_PUBLISH_INTERVAL_MS + 250UL)
+                               : 1UL;
         return;
       }
     }

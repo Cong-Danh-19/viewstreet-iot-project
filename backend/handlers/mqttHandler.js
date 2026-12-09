@@ -47,7 +47,9 @@ module.exports = function registerMqttHandlers(io) {
         if (!updated) return;
 
         const n = updated.node;
-        console.log(`[MQTT][${nodeId}] Temp=${n.temp}°C Humi=${n.humi}% Light=${n.light}Lux PIR=${n.motion} LED=${n.ledLevel}% Err=${n.error}`);
+        const hopInfo = n.hops ? ` | ESP-NOW via=${n.via || 'direct'} (${n.hops} hop)` : '';
+        const noteInfo = n.note ? ` | Note="${n.note}"` : '';
+        console.log(`[MQTT][${nodeId}] Temp=${n.temp}°C Humi=${n.humi}% Light=${n.light}Lux PIR=${n.motion} LED=${n.ledLevel}% Err=${n.error}${hopInfo}${noteInfo}`);
 
         // 5. Đánh thức 3 node trung gian & đồng bộ đồ thị định tuyến đa chặng
         routingService.wakeRelays(stateManager);

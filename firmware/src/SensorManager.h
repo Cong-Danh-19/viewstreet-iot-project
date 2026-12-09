@@ -259,6 +259,7 @@ class SensorManager {
       readings_.tempValid = true;
       readings_.humiValid = true;
       dht11Ok_ = true;
+      dhtFailStreak_ = 0;
       DebugManager::log("SENSOR", "Temperature: %.1f C | Humidity: %.1f %%", t, h);
     } else {
       invalidateDHT11("OUT_OF_RANGE");
@@ -266,6 +267,14 @@ class SensorManager {
   }
 
   void invalidateDHT11(const char* reason) {
+    if (dhtFailStreak_ < 255) ++dhtFailStreak_;
+
+    // Tolerate up to 2 transient single-wire timing misses (e.g. Wi-Fi RF interrupt during 4ms bit read)
+    // once real DHT11 hardware has been verified alive, keeping the last valid temperature/humidity.
+    if (dht11Ok_ && dhtFailStreak_ < 3) {
+      return;
+    }
+
     dht11Ok_ = false;
     if (Defaults::DHT11_FALLBACK_FIXED) {
       readings_.temperature = Defaults::DHT11_FALLBACK_TEMP_C;
@@ -281,7 +290,7 @@ class SensorManager {
     const uint32_t now = millis();
     if (lastDhtErrLogAt_ == 0 || (now - lastDhtErrLogAt_ >= 10000UL)) {
       lastDhtErrLogAt_ = now;
-      DebugManager::logHardwareError("DHT11", "GPIO%d %s", Pins::DHT11_DATA, reason);
+      DebugManager::logHardwareError("DHT11", "GPIO%d %s (streak=%u)", Pins::DHT11_DATA, reason, dhtFailStreak_);
     }
   }
 
@@ -294,6 +303,7 @@ class SensorManager {
   bool bhReady_ = false;
   uint8_t bhAddr_ = 0x23;
   bool dht11Ok_ = false;
+  uint8_t dhtFailStreak_ = 0;
   DhtPhase dhtPhase_ = DhtPhase::IDLE;
 
   uint32_t dhtStartAt_ = 0;

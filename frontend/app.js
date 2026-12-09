@@ -96,7 +96,7 @@ function renderNodeList() {
                     <span class="w-2 h-2 rounded-full shrink-0 ${n.online ? 'bg-emerald-400' : 'bg-slate-500'}"></span>
                     <span class="truncate">${n.name || id}</span>
                 </div>
-                <div class="text-[11px] text-slate-400 font-mono mt-0.5">${id} • Pin ${n.bat ?? 100}% • Tải ${n.load ?? 0}%</div>
+                <div class="text-[11px] text-slate-400 font-mono mt-0.5">${id} • Pin ${n.bat ?? 100}% • Tải ${n.load ?? 0}%${n.hops ? ` • Mesh ${n.hops} hop (qua ${n.via || 'GW'})` : ''}</div>
             </div>
             ${
                 isRelay
@@ -667,8 +667,10 @@ socket.on('camera_frame', (frame) => {
 
 socket.on('sensor_update', (node) => {
     if (!node || !node.id) return;
+    const meshTag = node.hops ? ` | ESP-NOW: qua ${node.via || 'GW'} (${node.hops} hop)` : '';
+    const noteTag = node.note ? ` | Data="${node.note}"` : '';
     logEvent(
-        `[${node.id}] Temp=${node.temp ?? '--'}°C | Humi=${node.humi ?? '--'}% | Light=${node.light ?? '--'} Lux | PIR=${node.motion ? 1 : 0} | LED=${node.ledLevel ?? 0}% | Err=${node.error || 'OK'}`,
+        `[${node.id}] Temp=${node.temp ?? '--'}°C | Humi=${node.humi ?? '--'}% | Light=${node.light ?? '--'} Lux | PIR=${node.motion ? 1 : 0} | LED=${node.ledLevel ?? 0}% | Err=${node.error || 'OK'}${meshTag}${noteTag}`,
         node.error && node.error !== 'OK' ? 'alert' : 'ok'
     );
     // Cập nhật trực tiếp điểm mới lên biểu đồ chuỗi thời gian của node đang xem

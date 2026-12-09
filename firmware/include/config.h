@@ -48,7 +48,7 @@ constexpr float DEFAULT_LIGHT_THRESHOLD_LUX = 80.0f;      // Bright >= 80 lux ->
 constexpr uint32_t DEFAULT_MOTION_HOLD_SEC = 10;          // Hold 100% brightness for 10s after PIR goes LOW
 
 constexpr bool DHT11_ENABLED = true;
-constexpr bool DHT11_FALLBACK_FIXED = true;               // Use fixed ambient temp/humi when DHT11 hardware is absent/faulty
+constexpr bool DHT11_FALLBACK_FIXED = false;              // Real DHT11 connected on GPIO15 -> use real readings!
 constexpr float DHT11_FALLBACK_TEMP_C = 28.5f;            // Fixed normal ambient temperature (°C)
 constexpr float DHT11_FALLBACK_HUMI_PCT = 65.0f;          // Fixed normal ambient humidity (%)
 constexpr bool DHT20_ENABLED = false;
