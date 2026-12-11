@@ -61,7 +61,7 @@ class SensorManager {
   const SensorReadings& readings() const { return readings_; }
   bool isBH1750Ok() const { return bhReady_ && readings_.lightValid; }
   bool isDHT11Ok() const {
-    return (dht11Ok_ || Defaults::DHT11_FALLBACK_FIXED) && readings_.tempValid && readings_.humiValid;
+    return dht11Ok_ && readings_.tempValid && readings_.humiValid;
   }
 
   void formatErrorString(bool cameraOk, char* out, size_t cap) const {
@@ -129,17 +129,10 @@ class SensorManager {
   }
 
   void initDHT11() {
-    if (Defaults::DHT11_FALLBACK_FIXED) {
-      readings_.temperature = Defaults::DHT11_FALLBACK_TEMP_C;
-      readings_.humidity = Defaults::DHT11_FALLBACK_HUMI_PCT;
-      readings_.tempValid = true;
-      readings_.humiValid = true;
-    }
     if (Defaults::DHT11_ENABLED && Pins::DHT11_DATA >= 0) {
       pinMode(Pins::DHT11_DATA, INPUT_PULLUP);
-      DebugManager::log("DHT11", "Initialized on GPIO%d (non-blocking poll=%lu ms, fallback=%.1fC/%.0f%%)",
-                        Pins::DHT11_DATA, static_cast<unsigned long>(Defaults::DHT11_POLL_INTERVAL_MS),
-                        Defaults::DHT11_FALLBACK_TEMP_C, Defaults::DHT11_FALLBACK_HUMI_PCT);
+      DebugManager::log("DHT11", "Initialized on GPIO%d (non-blocking poll=%lu ms)",
+                        Pins::DHT11_DATA, static_cast<unsigned long>(Defaults::DHT11_POLL_INTERVAL_MS));
     }
   }
 
@@ -276,13 +269,6 @@ class SensorManager {
     }
 
     dht11Ok_ = false;
-    if (Defaults::DHT11_FALLBACK_FIXED) {
-      readings_.temperature = Defaults::DHT11_FALLBACK_TEMP_C;
-      readings_.humidity = Defaults::DHT11_FALLBACK_HUMI_PCT;
-      readings_.tempValid = true;
-      readings_.humiValid = true;
-      return;
-    }
     readings_.tempValid = false;
     readings_.humiValid = false;
     readings_.temperature = NAN;
